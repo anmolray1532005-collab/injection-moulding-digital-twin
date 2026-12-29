@@ -87,19 +87,14 @@ class IRCycleSensor:
             # Throttle network streams to roughly 2Hz
             if time.time() - self.last_state_push >= 0.5:
                 try:
-                    # Sync with backend using the ESP32 overlay priority we built earlier!
-                    # 1. Fetch
-                    get_resp = requests.get(BACKEND_GET_URL, timeout=1.0)
-                    payload = get_resp.json() if get_resp.status_code == 200 else {}
-                    if "message" in payload: payload = {}
-                    
-                    # 2. Patch our IR logic directly in
-                    payload["source"] = "esp32"
-                    payload["cycle_type"] = self.state
-                    payload["time_taken"] = round(live_time_taken, 2)
-                    payload["timestamp"] = datetime.now().isoformat()
-                    
-                    # 3. Push
+                    # Push only the IR cycle fields; backend data fusion overlays them onto
+                    # simulation telemetry while this sensor is active.
+                    payload = {
+                        "source": "esp32",
+                        "cycle_type": self.state,
+                        "time_taken": round(live_time_taken, 2),
+                        "timestamp": datetime.now().isoformat(),
+                    }
                     requests.post(BACKEND_POST_URL, json=payload, timeout=1.0)
                     
                 except requests.exceptions.ConnectionError:

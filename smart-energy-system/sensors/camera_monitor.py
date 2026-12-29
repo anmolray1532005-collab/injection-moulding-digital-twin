@@ -74,10 +74,7 @@ def monitor_machine():
             print(f"[{datetime.now().strftime('%H:%M:%S')}] Pushing to backend - Status: {status}")
             
             try:
-                # Make HTTP POST to FastAPI backend
-                # Ensure you create an endpoint in 'main.py' to catch this, or merge it.
-                # response = requests.post(BACKEND_URL, json=payload, timeout=2)
-                pass
+                requests.post(BACKEND_URL, json=payload, timeout=2)
             except Exception as e:
                 print(f"Backend connection error: {e}")
                 

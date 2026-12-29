@@ -1,79 +1,112 @@
+from collections import deque
 from datetime import datetime
-import sys
 import os
+import sys
+from typing import Optional
 
-from models import MachineData, ProcessedMachineData
+try:
+    from .models import MachineData, ProcessedMachineData
+except ImportError:
+    from models import MachineData, ProcessedMachineData
 
-# Ensure the ml package is accessible from the backend directory
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+# Ensure the project root is importable so `ml.predict` resolves from any cwd
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
 try:
     from ml.predict import SmartEnergyMLPredictor
     ml_engine = SmartEnergyMLPredictor()
 except ImportError:
-    print("Warning: scikit-learn not installed. ML features disabled.")
+    print("Warning: scikit-learn/numpy not installed. ML features running in basic fallback mode.")
     ml_engine = None
 
-def process_machine_data(data: MachineData) -> ProcessedMachineData:
+# Rolling history buffer used to auto-train the ML engine on live telemetry
+_training_buffer = deque(maxlen=100)
+MIN_SAMPLES_TO_TRAIN = 20
+
+# Industrial operating thresholds
+TEMP_CRITICAL_C = 200.0
+COOLING_DELTA_MIN_C = 20.0
+POWER_OVERLOAD_KW = 40.0
+CLAMPING_FORCE_MAX_KN = 800.0
+
+
+def process_machine_data(
+    data: MachineData,
+    source: str = "simulation",
+    camera_status: Optional[str] = None,
+) -> ProcessedMachineData:
     """
-    Core Business Logic layer. Converts raw physics payload (MachineData) into 
-    ProcessedMachineData by calculating algorithmic thresholds and fusing it
-    against the live Isolation Forest ML model logic.
+    Core processing layer: computes derived metrics, evaluates safety thresholds,
+    and runs ML anomaly detection + power optimization on a fused MachineData packet.
     """
     alerts = []
-    
-    # ML PREDICTIONS
+
+    # Derived metrics
+    total_power = sum(p.power for p in data.processes) if data.processes else data.total_power
+    cooling_efficiency = round(data.temperature - data.cooling_temp, 2)
+
+    # Record sample and auto-train the ML models once enough history exists
     optimized_power = None
     is_ml_anomaly = False
+    ml_model_trained = False
+
     if ml_engine:
         try:
+            _training_buffer.append(data)
+            if not ml_engine.is_trained and len(_training_buffer) >= MIN_SAMPLES_TO_TRAIN:
+                ml_engine.train(list(_training_buffer))
+                print(f"[{datetime.now().isoformat()}] ML Engine trained on {len(_training_buffer)} live samples.")
+
             ml_results = ml_engine.predict(data)
             optimized_power = ml_results.get("optimized_power_suggestion")
-            is_ml_anomaly = ml_results.get("ml_anomaly_detected")
+            is_ml_anomaly = bool(ml_results.get("ml_anomaly_detected"))
+            ml_model_trained = bool(ml_results.get("ml_model_trained"))
             if is_ml_anomaly:
-               alerts.append("ML Engine: Complex Anomaly Profile Detected")
+                alerts.append("ML Engine: Complex Anomaly Profile Detected")
         except Exception as e:
             print(f"ML Engine Error: {e}")
 
-    # CALCULATIONS
-    total_power = sum(p.power for p in data.processes)
-    cooling_efficiency = data.temperature - data.cooling_temp
-    
-    # HARD-THRESHOLD ANOMALY DETECTION
-    if data.temperature > 200:
+    # Hard-threshold anomaly checks
+    if data.temperature > TEMP_CRITICAL_C:
         alerts.append("Overheating detected")
-        
-    if cooling_efficiency < 20:
+
+    if cooling_efficiency < COOLING_DELTA_MIN_C:
         alerts.append("Cooling system inefficient")
-        
-    if total_power >= 40:
+
+    if total_power >= POWER_OVERLOAD_KW:
         alerts.append("Power overload detected")
-        
-    if data.clamping_force > 800:
+
+    if data.clamping_force > CLAMPING_FORCE_MAX_KN:
         alerts.append("Excessive clamping force - mechanical stress risk")
-        
-    # OVERALL STATUS DETERMINATION
+
+    # Overall status
     if len(alerts) > 1:
         status = "Critical"
     elif len(alerts) == 1:
         status = "Warning"
     else:
         status = "Normal"
-        
-    # LOGGING
+
     if alerts:
-        timestamp_str = datetime.now().isoformat()
-        print(f"[{timestamp_str}] ANOMALIES DETECTED: {', '.join(alerts)}")
-        
+        print(f"[{datetime.now().isoformat()}] ANOMALIES DETECTED: {', '.join(alerts)}")
+
     return ProcessedMachineData(
-        total_power=total_power,
+        processes=data.processes,
+        total_power=round(total_power, 2),
         cooling_efficiency=cooling_efficiency,
-        temperature=data.temperature,
-        cooling_temp=data.cooling_temp,
+        temperature=round(data.temperature, 2),
+        cooling_temp=round(data.cooling_temp, 2),
         cycle_type=data.cycle_type,
-        clamping_force=data.clamping_force,
-        time_taken=data.time_taken,
+        clamping_force=round(data.clamping_force, 2),
+        time_taken=round(data.time_taken, 2),
         alerts=alerts,
         status=status,
+        source=source,
         optimized_power_suggestion=optimized_power,
-        ml_anomaly_detected=is_ml_anomaly
+        ml_anomaly_detected=is_ml_anomaly,
+        ml_model_trained=ml_model_trained,
+        camera_status=camera_status,
+        timestamp=data.timestamp or datetime.now(),
     )
